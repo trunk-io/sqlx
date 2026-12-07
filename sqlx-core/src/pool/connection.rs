@@ -15,6 +15,11 @@ use std::future::Future;
 
 const CLOSE_ON_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// trunk-io fork: the longest a dropped connection may hold its pool permit while it is returned.
+/// A port of transact-rs/sqlx#4350 (issue transact-rs/sqlx#4349) to 0.8.6. Remove this fork when
+/// an upstream release bounds the return.
+const RETURN_TO_POOL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A connection managed by a [`Pool`][crate::pool::Pool].
 ///
 /// Will be returned to the pool on-drop.
@@ -143,7 +148,15 @@ impl<DB: Database> PoolConnection<DB> {
 
         async move {
             let returned_to_pool = if let Some(floating) = floating {
-                floating.return_to_pool().await
+                // A peer that stops reading or answering makes the ping, `after_release` or a
+                // close wait for ever, and this task keeps its permit. On the timeout, dropping
+                // `floating` closes the socket and releases the permit.
+                crate::rt::timeout(RETURN_TO_POOL_TIMEOUT, floating.return_to_pool())
+                    .await
+                    .unwrap_or_else(|_| {
+                        tracing::warn!("timed out returning connection to pool; discarding it");
+                        false
+                    })
             } else {
                 false
             };
